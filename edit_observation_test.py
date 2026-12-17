@@ -348,6 +348,10 @@ ApplicationWindow {
             key("mousemove", "--window", windows[0], "50", "20")
             key("click", "1")
         key("key", "End")
+        if toolkit == "chromium" and os.environ.get("WISPR_TEST_FOCUS_EVENTS") == "1":
+            # Start off the editor so its focus event is the first one observed.
+            key("key", "F9")
+            time.sleep(0.2)
         with open(logs / "observer.log", "w") as log:
             test = subprocess.Popen(
                 [
@@ -368,15 +372,15 @@ ApplicationWindow {
                 time.sleep(0.02)
             # Registration reaches toolkit bridges asynchronously on a fresh bus.
             deadline = time.monotonic() + 7
+            first = True
             while "using focus-event target" not in (logs / "observer.log").read_text():
                 if os.environ.get("WISPR_TEST_REJECT") == "1" and test.poll() == 0:
                     break
                 assert test.poll() is None, (logs / "observer.log").read_text()
                 assert time.monotonic() < deadline, (logs / "observer.log").read_text()
-                key("key", "F9" if toolkit == "chromium" else "Tab")
-                if toolkit == "chromium":
-                    # Chromium can coalesce focus changes in the same frame.
-                    time.sleep(0.1)
+                if toolkit != "chromium" or not first:
+                    key("key", "F9" if toolkit == "chromium" else "Tab")
+                first = False
                 key("key", "F4" if toolkit == "chromium" else "shift+Tab")
                 key("key", "End")
                 time.sleep(0.5)
