@@ -12,6 +12,12 @@ import tempfile
 import time
 
 CHROMIUM_CASES = {
+    "composer_submit": (
+        "<p>install the cloud plugin</p>",
+        "install the claude plugin",
+        "install the cloud plugin",
+        "install the claude plugin",
+    ),
     "deep_editor": (
         "<p>hello wisper world</p>",
         "<p>hello whisper world</p>",
@@ -229,6 +235,12 @@ with tempfile.TemporaryDirectory(prefix="wispr-gtk4-logs-") as logs:
                 + before
                 + "</div>"
             )
+        if case == "composer_submit":
+            field = (
+                '<style>#editor:empty::before{content:attr(data-placeholder)}</style>'
+                '<div contenteditable="true" role="textbox" id="editor" '
+                'data-placeholder="Queue another message…">' + before + "</div>"
+            )
         if case == "deep_editor":
             field = '<div role="group">' * 43 + field + "</div>" * 43
         fixture.write_text(
@@ -247,7 +259,8 @@ with tempfile.TemporaryDirectory(prefix="wispr-gtk4-logs-") as logs:
             + "="
             + json.dumps(after)
             + "; editor.focus(); }"
-            + 'if(e.key === "F7") { e.preventDefault(); editor.focus(); }'
+            + 'if(e.key === "F6") { e.preventDefault(); editor.replaceChildren(); }'
+            + 'if(e.key === "F4") { e.preventDefault(); editor.focus(); }'
             + 'if(e.key === "F9") { e.preventDefault(); done.focus(); }'
             + "});</script>"
         )
@@ -335,6 +348,10 @@ ApplicationWindow {
             key("mousemove", "--window", windows[0], "50", "20")
             key("click", "1")
         key("key", "End")
+        if toolkit == "chromium" and os.environ.get("WISPR_TEST_FOCUS_EVENTS") == "1":
+            # Start off the editor so its focus event is the first one observed.
+            key("key", "F9")
+            time.sleep(0.2)
         with open(logs / "observer.log", "w") as log:
             test = subprocess.Popen(
                 [
@@ -355,13 +372,16 @@ ApplicationWindow {
                 time.sleep(0.02)
             # Registration reaches toolkit bridges asynchronously on a fresh bus.
             deadline = time.monotonic() + 7
+            first = True
             while "using focus-event target" not in (logs / "observer.log").read_text():
                 if os.environ.get("WISPR_TEST_REJECT") == "1" and test.poll() == 0:
                     break
                 assert test.poll() is None, (logs / "observer.log").read_text()
                 assert time.monotonic() < deadline, (logs / "observer.log").read_text()
-                key("key", "F9" if toolkit == "chromium" else "Tab")
-                key("key", "F7" if toolkit == "chromium" else "shift+Tab")
+                if toolkit != "chromium" or not first:
+                    key("key", "F9" if toolkit == "chromium" else "Tab")
+                first = False
+                key("key", "F4" if toolkit == "chromium" else "shift+Tab")
                 key("key", "End")
                 time.sleep(0.5)
         if (
@@ -389,6 +409,9 @@ ApplicationWindow {
             key("type", "--clearmodifiers", "hello whisper world")
         # Allow two observer polls to capture the completed correction.
         time.sleep(0.85)
+        if os.environ.get("WISPR_TEST_CASE") == "composer_submit":
+            key("key", "F6")
+            assert test.wait(timeout=8) == 0, (logs / "observer.log").read_text()
         key("key", "F9" if toolkit == "chromium" else "Tab")
         result = test.wait(timeout=5)
         assert result == 0, (logs / "observer.log").read_text()

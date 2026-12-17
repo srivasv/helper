@@ -21,6 +21,7 @@ type NodeRead<'a> = Pin<Box<dyn Future<Output = Result<(Vec<char>, Role, i32)>> 
 pub(super) struct Snapshot {
     pub chars: Vec<char>,
     pub caret: i32,
+    pub placeholder: bool,
     expanded: bool,
     selection: Option<(i32, i32)>,
 }
@@ -158,12 +159,55 @@ async fn snapshot(
     if acc.parent().await.map_err(err)? != parent {
         return Err("editor was reparented".into());
     }
+    let placeholder = !selected
+        && !reader.expanded
+        && !chars.is_empty()
+        && composer_placeholder(conn, root, &acc, &chars)
+            .await
+            .unwrap_or(false);
     Ok(Snapshot {
-        chars,
-        caret,
+        chars: if placeholder { Vec::new() } else { chars },
+        caret: if placeholder { 0 } else { caret },
+        placeholder,
         expanded: reader.expanded,
         selection: reader.context_selection,
     })
+}
+
+// Chromium flattens :empty::before into the textbox's Text interface.
+// Only the single static child distinguishes the hint from typed text.
+async fn composer_placeholder(
+    conn: &zbus::Connection,
+    root: &ObjectRef,
+    acc: &atspi::proxy::accessible::AccessibleProxy<'_>,
+    chars: &[char],
+) -> Result<bool> {
+    let attrs = acc.get_attributes().await.map_err(err)?;
+    if attrs.get("tag").map(String::as_str) != Some("div")
+        || attrs.get("xml-roles").map(String::as_str) != Some("textbox")
+        || acc.child_count().await.map_err(err)? != 1
+    {
+        return Ok(false);
+    }
+    let child = acc.get_child_at_index(0).await.map_err(err)?;
+    if child.name != root.name {
+        return Ok(false);
+    }
+    let child = child.as_accessible_proxy(conn).await.map_err(err)?;
+    if child.parent().await.map_err(err)? != *root
+        || child.get_role().await.map_err(err)? != Role::Static
+    {
+        return Ok(false);
+    }
+    let states = child.get_state().await.map_err(err)?;
+    Ok(!states.contains(State::Editable)
+        && !states.contains(State::Defunct)
+        && child
+            .name()
+            .await
+            .map_err(err)?
+            .chars()
+            .eq(chars.iter().copied()))
 }
 
 async fn docs_editor(conn: &zbus::Connection, parent: &ObjectRef) -> bool {
@@ -966,6 +1010,7 @@ mod tests {
                 caret: -1,
                 expanded: true,
                 selection: None,
+                placeholder: false,
             }
         );
         // Chromium's root caret names the paragraph placeholder; the paragraph
