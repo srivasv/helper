@@ -259,9 +259,8 @@ with tempfile.TemporaryDirectory(prefix="wispr-gtk4-logs-") as logs:
             + "="
             + json.dumps(after)
             + "; editor.focus(); }"
-            + 'if(e.key === "F5") { e.preventDefault(); done.focus(); editor.focus(); }'
             + 'if(e.key === "F6") { e.preventDefault(); editor.replaceChildren(); }'
-            + 'if(e.key === "F7") { e.preventDefault(); editor.focus(); }'
+            + 'if(e.key === "F4") { e.preventDefault(); editor.focus(); }'
             + 'if(e.key === "F9") { e.preventDefault(); done.focus(); }'
             + "});</script>"
         )
@@ -374,11 +373,11 @@ ApplicationWindow {
                     break
                 assert test.poll() is None, (logs / "observer.log").read_text()
                 assert time.monotonic() < deadline, (logs / "observer.log").read_text()
-                if os.environ.get("WISPR_TEST_CASE") == "composer_submit":
-                    key("key", "F5")
-                else:
-                    key("key", "F9" if toolkit == "chromium" else "Tab")
-                    key("key", "F7" if toolkit == "chromium" else "shift+Tab")
+                key("key", "F9" if toolkit == "chromium" else "Tab")
+                if toolkit == "chromium":
+                    # Chromium can coalesce focus changes in the same frame.
+                    time.sleep(0.1)
+                key("key", "F4" if toolkit == "chromium" else "shift+Tab")
                 key("key", "End")
                 time.sleep(0.5)
         if (
