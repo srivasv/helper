@@ -182,6 +182,8 @@ async fn run(
             break "focus_changed";
         }
         let now = match super::atspi_text::read(conn, &focused).await {
+            // Submission can leave focus in the same, now empty, composer.
+            Ok(now) if now.placeholder => break "field_cleared",
             Ok(now) => now.chars,
             Err(e) => {
                 log::debug!("atspi_edit: snapshot rejected: {e}");
@@ -1036,6 +1038,17 @@ mod tests {
             ),
         ));
         let result = result.expect("observer timed out");
+        if std::env::var("WISPR_TEST_CASE").as_deref() == Ok("composer_submit") {
+            runtime().block_on(async {
+                let bus = AccessibilityConnection::new().await.unwrap();
+                let conn = bus.connection();
+                let field = find_focused_field(conn, None).await.unwrap().unwrap();
+                let context = super::super::atspi_text::context(conn, &field)
+                    .await
+                    .unwrap();
+                assert!(context.contents.is_empty());
+            });
+        }
         if std::env::var("WISPR_TEST_REJECT").as_deref() == Ok("1") {
             assert!(
                 !matches!(result, Ok(Some(_))),
@@ -1047,7 +1060,11 @@ mod tests {
                 Some((
                     std::env::var("WISPR_TEST_EDITED")
                         .unwrap_or_else(|_| "hello whisper world".into()),
-                    "focus_changed"
+                    if std::env::var("WISPR_TEST_CASE").as_deref() == Ok("composer_submit") {
+                        "field_cleared"
+                    } else {
+                        "focus_changed"
+                    }
                 ))
             );
         }
