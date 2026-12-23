@@ -147,7 +147,7 @@ async fn run(
     for attempt in 0..BASELINE_TRIES {
         if let Ok(snapshot) = super::atspi_text::read(conn, &focused).await {
             if let Some(span) = baseline_span(&snapshot.chars, &pasted_chars, snapshot.caret) {
-                found = Some((snapshot.chars, span));
+                found = Some((snapshot, span));
                 break;
             }
         }
@@ -155,7 +155,9 @@ async fn run(
             tokio::time::sleep(POLL).await;
         }
     }
-    let (baseline, span) = found.ok_or("pasted text not found in field")?;
+    let (snapshot, span) = found.ok_or("pasted text not found in field")?;
+    let scope = snapshot.scope;
+    let baseline = snapshot.chars;
     let before = baseline[..span.start].to_vec();
     let after = baseline[span.end..].to_vec();
     let observed = baseline[span].to_vec();
@@ -184,7 +186,13 @@ async fn run(
         let now = match super::atspi_text::read(conn, &focused).await {
             // Submission can leave focus in the same, now empty, composer.
             Ok(now) if now.placeholder => break "field_cleared",
-            Ok(now) => now.chars,
+            Ok(now) => {
+                // shortcut: one Docs block; multi-block pastes need stable anchors.
+                if now.scope != scope {
+                    break "focus_changed";
+                }
+                now.chars
+            }
             Err(e) => {
                 log::debug!("atspi_edit: snapshot rejected: {e}");
                 failed_reads += 1;
@@ -1030,7 +1038,7 @@ mod tests {
         let result = runtime().block_on(until_cancelled(
             generation,
             &GENERATION,
-            Duration::from_secs(15),
+            Duration::from_secs(25),
             run(
                 "toolkit-regression",
                 &std::env::var("WISPR_TEST_PASTED").unwrap_or_else(|_| "hello wisper world".into()),
@@ -1062,6 +1070,8 @@ mod tests {
                         .unwrap_or_else(|_| "hello whisper world".into()),
                     if std::env::var("WISPR_TEST_CASE").as_deref() == Ok("composer_submit") {
                         "field_cleared"
+                    } else if std::env::var("WISPR_TEST_CASE").as_deref() == Ok("docs_table") {
+                        "idle_timeout"
                     } else {
                         "focus_changed"
                     }

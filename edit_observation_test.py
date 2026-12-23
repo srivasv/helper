@@ -5,6 +5,7 @@ import os
 import shutil
 import signal
 import json
+import html
 from pathlib import Path
 import subprocess
 import sys
@@ -17,6 +18,19 @@ CHROMIUM_CASES = {
         "install the claude plugin",
         "install the cloud plugin",
         "install the claude plugin",
+    ),
+    "docs_table": (
+        "<table><tr><td><p>before Prident after</p></td></tr></table>",
+        "before trident after",
+        "Prident",
+        "trident",
+    ),
+    "docs_block_change": (
+        "<table><tr><td><p>before Prident after</p></td>"
+        "<td><p>before unrelated after</p></td></tr></table>",
+        "before unrelated after",
+        "Prident",
+        "Prident",
     ),
     "deep_editor": (
         "<p>hello wisper world</p>",
@@ -224,6 +238,7 @@ with tempfile.TemporaryDirectory(prefix="wispr-gtk4-logs-") as logs:
         assert browser, "Set CHROMIUM_BIN to a Chromium executable"
         fixture = logs / "field.html"
         case = os.environ["WISPR_TEST_CASE"]
+        docs = case.startswith("docs_")
         before, after, _, expected = CHROMIUM_CASES[case]
         if case == "textarea":
             field = '<textarea id="editor">' + before + "</textarea>"
@@ -243,14 +258,25 @@ with tempfile.TemporaryDirectory(prefix="wispr-gtk4-logs-") as logs:
             )
         if case == "deep_editor":
             field = '<div role="group">' * 43 + field + "</div>" * 43
-        fixture.write_text(
+        focus = "editor.focus();"
+        if docs:
+            focus += (
+                'getSelection().selectAllChildren(editor.querySelector("p"));'
+                "getSelection().collapseToEnd();"
+            )
+        page = (
             '<!doctype html><meta charset="utf-8"><title>Wispr edit regression</title>'
             + field
             + '<button id="done">Done</button><aside>private history</aside><script>'
-            + 'editor.focus(); document.addEventListener("keydown", e => {'
+            + focus
+            + 'document.addEventListener("keydown", e => {'
             + 'if(e.key === "F8") { e.preventDefault(); editor.'
             + (
-                "outerHTML"
+                'querySelectorAll("p")[1].firstChild.nodeValue'
+                if case == "docs_block_change"
+                else 'querySelector("p").firstChild.nodeValue'
+                if case == "docs_table"
+                else "outerHTML"
                 if case == "replace_editor"
                 else "value"
                 if case == "textarea"
@@ -258,12 +284,33 @@ with tempfile.TemporaryDirectory(prefix="wispr-gtk4-logs-") as logs:
             )
             + "="
             + json.dumps(after)
-            + "; editor.focus(); }"
+            + ";"
+            + focus
+            + (
+                'getSelection().selectAllChildren(editor.querySelectorAll("p")[1]);'
+                'getSelection().collapseToEnd();'
+                if case == "docs_block_change"
+                else ""
+            )
+            + "}"
             + 'if(e.key === "F6") { e.preventDefault(); editor.replaceChildren(); }'
-            + 'if(e.key === "F4") { e.preventDefault(); editor.focus(); }'
+            + 'if(e.key === "F4") { e.preventDefault();'
+            + focus
+            + '}'
             + 'if(e.key === "F9") { e.preventDefault(); done.focus(); }'
             + "});</script>"
         )
+        if docs:
+            page = (
+                '<!doctype html><title>Wispr edit regression</title>'
+                '<iframe class="docs-texteventtarget-iframe" srcdoc="'
+                + html.escape(page, quote=True)
+                + '"></iframe><script>document.addEventListener("keydown", e => {'
+                + 'if (["F4", "F8", "F9"].includes(e.key)) { e.preventDefault();'
+                + 'document.querySelector("iframe").contentDocument.dispatchEvent('
+                + 'new KeyboardEvent("keydown", {key: e.key})); } });</script>'
+            )
+        fixture.write_text(page)
         dialog_command = [
             browser,
             "--no-sandbox",
@@ -344,7 +391,7 @@ ApplicationWindow {
             ],
             check=True,
         )
-        if toolkit == "chromium":
+        if toolkit == "chromium" and not docs:
             key("mousemove", "--window", windows[0], "50", "20")
             key("click", "1")
         key("key", "End")
@@ -374,6 +421,12 @@ ApplicationWindow {
             deadline = time.monotonic() + 7
             first = True
             while "using focus-event target" not in (logs / "observer.log").read_text():
+                # Chromium can send the table cell instead of the editable root.
+                if (
+                    os.environ.get("WISPR_TEST_CASE", "").startswith("docs_")
+                    and "observing (before=" in (logs / "observer.log").read_text()
+                ):
+                    break
                 if os.environ.get("WISPR_TEST_REJECT") == "1" and test.poll() == 0:
                     break
                 assert test.poll() is None, (logs / "observer.log").read_text()
@@ -400,7 +453,10 @@ ApplicationWindow {
                 )
             assert time.monotonic() < deadline, "Observer did not baseline the field"
             time.sleep(0.02)
-        if os.environ.get("WISPR_TEST_FOCUS_EVENTS") == "1":
+        if (
+            os.environ.get("WISPR_TEST_FOCUS_EVENTS") == "1"
+            and not os.environ.get("WISPR_TEST_CASE", "").startswith("docs_")
+        ):
             assert "using focus-event target" in (logs / "observer.log").read_text()
         if toolkit == "chromium":
             key("key", "F8")
@@ -412,8 +468,10 @@ ApplicationWindow {
         if os.environ.get("WISPR_TEST_CASE") == "composer_submit":
             key("key", "F6")
             assert test.wait(timeout=8) == 0, (logs / "observer.log").read_text()
-        key("key", "F9" if toolkit == "chromium" else "Tab")
-        result = test.wait(timeout=5)
+        if not os.environ.get("WISPR_TEST_CASE", "").startswith("docs_"):
+            key("key", "F9" if toolkit == "chromium" else "Tab")
+        timeout = 20 if os.environ.get("WISPR_TEST_CASE") == "docs_table" else 5
+        result = test.wait(timeout=timeout)
         assert result == 0, (logs / "observer.log").read_text()
         print(
             "PASS: "

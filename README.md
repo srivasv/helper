@@ -219,10 +219,17 @@ per pass; two consistent passes are required. Existing report and watch caps
 still apply. Lazy Chromium accessibility is activated by top-level metadata
 queries, without enabling a screen reader.
 
+Google Docs requires both screen reader and braille support enabled in
+Tools > Accessibility settings. Correction observation follows the caret's
+embedded table/row/cell chain to one text block, retaining the full paragraph
+including inline links. Moving to another block ends observation with the last
+captured text. Dictated spans crossing blocks remain unsupported.
+
 The Chromium matrix uses a fresh profile, private Xvfb and private D-Bus for
 plain/rich text, paragraphs, formatting, Unicode, links, mentions, anchors,
 editor replacement and rejected private/ambiguous content. It covers focus
-events and discovery without a renderer-accessibility launch flag. Install
+events, Google Docs-style table corrections after 15 seconds idle, and
+discovery without a renderer-accessibility launch flag. Install
 Chromium (or Chrome) and the AT-SPI Python introspection bindings, then run:
 
 ```bash

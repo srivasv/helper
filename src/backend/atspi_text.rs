@@ -22,6 +22,7 @@ pub(super) struct Snapshot {
     pub chars: Vec<char>,
     pub caret: i32,
     pub placeholder: bool,
+    pub scope: Option<ObjectRef>,
     expanded: bool,
     selection: Option<(i32, i32)>,
 }
@@ -126,14 +127,18 @@ async fn snapshot(
 ) -> Result<Snapshot> {
     let acc = root.as_accessible_proxy(conn).await.map_err(err)?;
     let parent = acc.parent().await.map_err(err)?;
+    let docs = !selected && docs_editor(conn, &parent).await;
+    let observation = docs && !map_caret;
     let mut reader = Reader {
         conn,
         seen: HashSet::new(),
         chars_read: 0,
         expanded: false,
         selected,
-        map_caret,
-        caret_only: map_caret && docs_editor(conn, &parent).await,
+        map_caret: map_caret || observation,
+        caret_only: docs,
+        observation,
+        scope: observation.then(|| root.clone()),
         context_selected: false,
         context_selection: None,
     };
@@ -169,6 +174,7 @@ async fn snapshot(
         chars: if placeholder { Vec::new() } else { chars },
         caret: if placeholder { 0 } else { caret },
         placeholder,
+        scope: reader.scope,
         expanded: reader.expanded,
         selection: reader.context_selection,
     })
@@ -273,6 +279,8 @@ struct Reader<'a> {
     selected: bool,
     map_caret: bool,
     caret_only: bool,
+    observation: bool,
+    scope: Option<ObjectRef>,
     context_selected: bool,
     context_selection: Option<(i32, i32)>,
 }
@@ -365,6 +373,7 @@ impl Reader<'_> {
                         .ok_or("missing embedded context selection")?,
                 )
             } else if self.map_caret
+                && !self.observation
                 && parent.is_none()
                 && (self.caret_only || raw.contains(&'\u{fffc}'))
             {
@@ -389,8 +398,16 @@ impl Reader<'_> {
             }
             // Docs exposes the whole document, including unrelated tables. Follow
             // only the caret's embedded-object chain to its current text block.
-            if self.caret_only && raw_caret >= 0 && raw.get(raw_caret as usize) == Some(&'\u{fffc}')
+            let follow_caret = self.caret_only
+                && (!self.observation || parent.is_none() || context_block_role(role));
+            if self.observation
+                && follow_caret
+                && raw.contains(&'\u{fffc}')
+                && raw.get(raw_caret as usize) != Some(&'\u{fffc}')
             {
+                return Err("Docs caret block unavailable".into());
+            }
+            if follow_caret && raw_caret >= 0 && raw.get(raw_caret as usize) == Some(&'\u{fffc}') {
                 range = raw_caret as usize..raw_caret as usize + 1;
             }
             self.chars_read += raw.len();
@@ -457,6 +474,9 @@ impl Reader<'_> {
                     return Err("ambiguous embedded link".into());
                 }
                 let child = proxy.get_object(0).await.map_err(err)?;
+                if self.observation && follow_caret {
+                    self.scope = Some(child.clone());
+                }
                 let selected_context = self.context_selected;
                 self.context_selected = select_child && raw_caret == offset as i32;
                 let (chars, child_role, child_caret) =
@@ -910,6 +930,51 @@ mod tests {
                 assert_eq!(result.after_text, "日本 already.");
                 assert!(result.selected_text.is_empty());
                 assert_eq!(unrelated_data.lock().unwrap().reads, 0);
+                // Correction observation must reach the same Docs paragraph.
+                parent_data.lock().unwrap().text = "We were discussing Prident already.".into();
+                let baseline = read(&client, &editor)
+                    .await
+                    .expect("Docs correction baseline");
+                assert_eq!(
+                    baseline.chars.iter().collect::<String>(),
+                    "We were discussing Prident already."
+                );
+                assert_eq!(baseline.scope, Some(parent.clone()));
+                assert_eq!(baseline.caret, -1);
+                for caret in [-1, 2] {
+                    editor_data.lock().unwrap().caret = Some(caret);
+                    assert!(read(&client, &editor).await.is_err());
+                    assert_eq!(unrelated_data.lock().unwrap().reads, 0);
+                }
+                editor_data.lock().unwrap().caret = Some(1);
+                parent_data.lock().unwrap().text = "We were discussing trident already.".into();
+                let edited = read(&client, &editor).await.expect("Docs corrected text");
+                assert_eq!(
+                    edited.chars.iter().collect::<String>(),
+                    "We were discussing trident already."
+                );
+                assert_eq!(edited.scope, baseline.scope);
+                assert_eq!(unrelated_data.lock().unwrap().reads, 0);
+                // Identical text in another caret block is a different scope.
+                let (other, other_data) = fixture(
+                    &server,
+                    "/other_paragraph",
+                    &editor,
+                    Role::Paragraph,
+                    "We were discussing trident already.",
+                )
+                .await;
+                other_data.lock().unwrap().start = 2;
+                editor_data.lock().unwrap().text.push('\u{fffc}');
+                editor_data.lock().unwrap().links.push(other);
+                editor_data.lock().unwrap().caret = Some(2);
+                let moved = read(&client, &editor).await.unwrap();
+                assert_eq!(moved.chars, edited.chars);
+                assert_ne!(moved.scope, edited.scope);
+                editor_data.lock().unwrap().caret = Some(1);
+                editor_data.lock().unwrap().text.pop();
+                editor_data.lock().unwrap().links.pop();
+                parent_data.lock().unwrap().text = "We were discussing 日本 already.".into();
                 // Docs reports a selected word as the ancestor's one object marker.
                 editor_data.lock().unwrap().selection = Some((1, 2));
                 parent_data.lock().unwrap().selection = Some((19, 21));
@@ -940,6 +1005,15 @@ mod tests {
                 assert_eq!(selected.before_text, "We were clearly discussing ");
                 assert_eq!(selected.selected_text, "日本");
                 assert_eq!(selected.after_text, " already.");
+                // A caret inside an inline link must retain the whole paragraph.
+                parent_data.lock().unwrap().caret = Some(8);
+                let linked = read(&client, &editor).await.unwrap();
+                assert_eq!(
+                    linked.chars.iter().collect::<String>(),
+                    "We were clearly discussing 日本 already."
+                );
+                assert_eq!(linked.scope, baseline.scope);
+                parent_data.lock().unwrap().caret = Some(22);
                 for range in [(20, 999), (22, 20), (20, 20)] {
                     parent_data.lock().unwrap().selection = Some(range);
                     assert!(context(&client, &editor).await.is_err());
@@ -1008,6 +1082,7 @@ mod tests {
             Snapshot {
                 chars: "hello 日本 🦀\nworld".chars().collect(),
                 caret: -1,
+                scope: None,
                 expanded: true,
                 selection: None,
                 placeholder: false,
